@@ -1,0 +1,247 @@
+import logging
+import os
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
+from supabase import create_client
+
+logging.basicConfig(level=logging.INFO)
+
+BOT_TOKEN = os.environ.get('BOT_TOKEN')
+SUPABASE_URL = os.environ.get('SUPABASE_URL')
+SUPABASE_KEY = os.environ.get('SUPABASE_KEY')
+
+db = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+BRANDS = ['RMS ZEITMEISTER','ROMANSON','DAVID GUNER','DAYMOND RENE','DICE KAYEK','MICHEL RENE','QUARK','POLICE','FERRUCI','HAUREX','ENOX','TROFISH','CITRON','DANIEL HECHTER','CAZAL','JEAN BARTINS','Q&Q','QUAMER','POLO']
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = [
+        [InlineKeyboardButton("📦 Витрины", callback_data='showcases'),
+         InlineKeyboardButton("🔍 Поиск", callback_data='search')],
+        [InlineKeyboardButton("➕ Добавить товар", callback_data='add'),
+         InlineKeyboardButton("📊 Остатки", callback_data='low_stock')],
+        [InlineKeyboardButton("💰 Продажи сегодня", callback_data='sales_today')]
+    ]
+    await update.message.reply_text(
+        "⌚ *RMS Склад часов*\nВыберите действие:",
+        parse_mode='Markdown',
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+
+    if data == 'showcases':
+        buttons = [[InlineKeyboardButton(f"Витрина {i}", callback_data=f'sc_{i}')] for i in range(1, 32)]
+        await query.message.reply_text("Выберите витрину:", reply_markup=InlineKeyboardMarkup(buttons))
+
+    elif data.startswith('sc_'):
+        num = data.split('_')[1]
+        res = db.from_('watches').select('*').eq('showcase', num).execute()
+        watches = res.data
+        if not watches:
+            await query.message.reply_text(f"Витрина {num} пуста.")
+            return
+        for w in watches:
+            text = f"⌚ *{w['brand']} {w['model']}*\n📋 Код: `{w['code']}`\n💰 Цена: ${w['price']}\n🏪 Витрина {w['showcase']}: {w['qty_shop']} шт\n🏠 Дома: {w['qty_home']} шт"
+            if w.get('notes'):
+                text += f"\n📝 {w['notes']}"
+            kb = [[
+                InlineKeyboardButton("📤 Продать", callback_data=f"sell_{w['id']}"),
+                InlineKeyboardButton("📥 Приход", callback_data=f"recv_{w['id']}")
+            ]]
+            if w.get('photo_id'):
+                await query.message.reply_photo(w['photo_id'], caption=text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(kb))
+            else:
+                await query.message.reply_text(text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(kb))
+
+    elif data == 'low_stock':
+        res = db.from_('watches').select('*').execute()
+        low = [w for w in res.data if (w['qty_shop'] + w['qty_home']) <= w['min_qty']]
+        if not low:
+            await query.message.reply_text("✅ Всё в порядке, нехватки нет!")
+            return
+        text = "⚠️ *Нехватка товаров:*\n\n"
+        for w in low:
+            text += f"• {w['brand']} {w['model']} (Витрина {w['showcase']}) — {w['qty_shop']+w['qty_home']} шт\n"
+        await query.message.reply_text(text, parse_mode='Markdown')
+
+    elif data == 'sales_today':
+        from datetime import date
+        today = str(date.today())
+        res = db.from_('history').select('*').gte('created_at', today).eq('type', 'out').execute()
+        sales = res.data
+        if not sales:
+            await query.message.reply_text("Сегодня продаж нет.")
+            return
+        total = sum(s.get('total_price', 0) for s in sales)
+        text = f"💰 *Продажи за сегодня:*\n\n"
+        for s in sales:
+            text += f"• {s['item_name']} — {s['qty']} шт × ${s.get('unit_price',0)} = ${s.get('total_price',0)}\n"
+        text += f"\n*Итого: ${total}*"
+        await query.message.reply_text(text, parse_mode='Markdown')
+
+    elif data.startswith('sell_'):
+        wid = data.split('_')[1]
+        context.user_data['action'] = 'sell'
+        context.user_data['watch_id'] = wid
+        await query.message.reply_text("Сколько штук продано? Введите число:")
+
+    elif data.startswith('recv_'):
+        wid = data.split('_')[1]
+        context.user_data['action'] = 'recv'
+        context.user_data['watch_id'] = wid
+        await query.message.reply_text("Сколько штук получено? Введите число и место через пробел:\nНапример: `3 магазин` или `5 дом`", parse_mode='Markdown')
+
+    elif data == 'add':
+        context.user_data['action'] = 'add_brand'
+        buttons = [[InlineKeyboardButton(b, callback_data=f'brand_{b}')] for b in BRANDS]
+        await query.message.reply_text("Выберите бренд:", reply_markup=InlineKeyboardMarkup(buttons))
+
+    elif data.startswith('brand_'):
+        brand = data[6:]
+        context.user_data['new_watch'] = {'brand': brand}
+        context.user_data['action'] = 'add_model'
+        await query.message.reply_text(f"Бренд: *{brand}*\nВведите модель:", parse_mode='Markdown')
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+    action = context.user_data.get('action')
+
+    if action == 'sell':
+        try:
+            qty = int(text)
+            wid = context.user_data['watch_id']
+            res = db.from_('watches').select('*').eq('id', wid).single().execute()
+            w = res.data
+            if qty > w['qty_shop']:
+                await update.message.reply_text(f"❌ В витрине только {w['qty_shop']} шт!")
+                return
+            new_qty = w['qty_shop'] - qty
+            total_price = qty * w['price']
+            db.from_('watches').update({'qty_shop': new_qty}).eq('id', wid).execute()
+            db.from_('history').insert({'item_id': wid, 'item_name': f"{w['brand']} {w['model']}", 'type': 'out', 'qty': qty, 'loc': 'магазин', 'unit_price': w['price'], 'total_price': total_price, 'note': 'Продажа'}).execute()
+            await update.message.reply_text(f"✅ Продано {qty} шт\n⌚ {w['brand']} {w['model']}\n💰 Сумма: ${total_price}\n🏪 Остаток в витрине: {new_qty} шт")
+            context.user_data.clear()
+        except:
+            await update.message.reply_text("Введите число!")
+
+    elif action == 'recv':
+        try:
+            parts = text.split()
+            qty = int(parts[0])
+            loc = parts[1] if len(parts) > 1 else 'магазин'
+            wid = context.user_data['watch_id']
+            res = db.from_('watches').select('*').eq('id', wid).single().execute()
+            w = res.data
+            if 'дом' in loc.lower():
+                db.from_('watches').update({'qty_home': w['qty_home'] + qty}).eq('id', wid).execute()
+                place = 'дом'
+            else:
+                db.from_('watches').update({'qty_shop': w['qty_shop'] + qty}).eq('id', wid).execute()
+                place = 'магазин'
+            db.from_('history').insert({'item_id': wid, 'item_name': f"{w['brand']} {w['model']}", 'type': 'in', 'qty': qty, 'loc': place, 'note': 'Приход'}).execute()
+            await update.message.reply_text(f"✅ Получено {qty} шт → {place}\n⌚ {w['brand']} {w['model']}")
+            context.user_data.clear()
+        except:
+            await update.message.reply_text("Введите: число место\nНапример: 3 магазин")
+
+    elif action == 'add_model':
+        context.user_data['new_watch']['model'] = text
+        context.user_data['action'] = 'add_code'
+        await update.message.reply_text("Введите код модели (артикул):")
+
+    elif action == 'add_code':
+        context.user_data['new_watch']['code'] = text
+        context.user_data['action'] = 'add_showcase'
+        await update.message.reply_text("В какой витрине? (введите номер 1-31):")
+
+    elif action == 'add_showcase':
+        context.user_data['new_watch']['showcase'] = text
+        context.user_data['action'] = 'add_price'
+        await update.message.reply_text("Цена продажи (в долларах):")
+
+    elif action == 'add_price':
+        context.user_data['new_watch']['price'] = float(text)
+        context.user_data['action'] = 'add_qty_shop'
+        await update.message.reply_text("Сколько штук в витрине (магазин)?")
+
+    elif action == 'add_qty_shop':
+        context.user_data['new_watch']['qty_shop'] = int(text)
+        context.user_data['action'] = 'add_qty_home'
+        await update.message.reply_text("Сколько штук дома (запас)?")
+
+    elif action == 'add_qty_home':
+        context.user_data['new_watch']['qty_home'] = int(text)
+        context.user_data['action'] = 'add_min'
+        await update.message.reply_text("Минимальный остаток (при скольких предупреждать)?")
+
+    elif action == 'add_min':
+        context.user_data['new_watch']['min_qty'] = int(text)
+        context.user_data['action'] = 'add_notes'
+        await update.message.reply_text("Заметки (или напишите '-' если нет):")
+
+    elif action == 'add_notes':
+        nw = context.user_data['new_watch']
+        nw['notes'] = '' if text == '-' else text
+        context.user_data['action'] = 'add_photo'
+        await update.message.reply_text("Отправьте фото часов (или напишите '-' чтобы пропустить):")
+
+    elif action == 'add_photo':
+        nw = context.user_data['new_watch']
+        nw['photo_id'] = None
+        db.from_('watches').insert(nw).execute()
+        await update.message.reply_text(f"✅ Товар добавлен!\n⌚ {nw['brand']} {nw['model']}\n💰 ${nw['price']}\n🏪 Витрина {nw['showcase']}")
+        context.user_data.clear()
+
+    else:
+        q = text.lower()
+        if 'витрина' in q:
+            num = ''.join(filter(str.isdigit, q))
+            if num:
+                res = db.from_('watches').select('*').eq('showcase', num).execute()
+                watches = res.data
+                if not watches:
+                    await update.message.reply_text(f"Витрина {num} пуста.")
+                    return
+                for w in watches:
+                    t = f"⌚ *{w['brand']} {w['model']}*\n📋 Код: `{w['code']}`\n💰 ${w['price']}\n🏪 Витрина: {w['qty_shop']} шт | 🏠 Дом: {w['qty_home']} шт"
+                    kb = [[InlineKeyboardButton("📤 Продать", callback_data=f"sell_{w['id']}"), InlineKeyboardButton("📥 Приход", callback_data=f"recv_{w['id']}")]]
+                    if w.get('photo_id'):
+                        await update.message.reply_photo(w['photo_id'], caption=t, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(kb))
+                    else:
+                        await update.message.reply_text(t, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(kb))
+        else:
+            res = db.from_('watches').select('*').execute()
+            found = [w for w in res.data if q in w['brand'].lower() or q in w['model'].lower() or q in (w['code'] or '').lower()]
+            if found:
+                for w in found:
+                    t = f"⌚ *{w['brand']} {w['model']}*\n📋 Код: `{w['code']}`\n💰 ${w['price']}\n🏪 Витрина {w['showcase']}: {w['qty_shop']} шт | 🏠 Дом: {w['qty_home']} шт"
+                    kb = [[InlineKeyboardButton("📤 Продать", callback_data=f"sell_{w['id']}"), InlineKeyboardButton("📥 Приход", callback_data=f"recv_{w['id']}")]]
+                    if w.get('photo_id'):
+                        await update.message.reply_photo(w['photo_id'], caption=t, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(kb))
+                    else:
+                        await update.message.reply_text(t, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(kb))
+            else:
+                await update.message.reply_text("Ничего не найдено. Попробуйте /start")
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    action = context.user_data.get('action')
+    if action == 'add_photo':
+        nw = context.user_data['new_watch']
+        photo_id = update.message.photo[-1].file_id
+        nw['photo_id'] = photo_id
+        db.from_('watches').insert(nw).execute()
+        await update.message.reply_text(f"✅ Товар добавлен с фото!\n⌚ {nw['brand']} {nw['model']}\n💰 ${nw['price']}\n🏪 Витрина {nw['showcase']}")
+        context.user_data.clear()
+
+app = Application.builder().token(BOT_TOKEN).build()
+app.add_handler(CommandHandler('start', start))
+app.add_handler(CallbackQueryHandler(button))
+app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+if __name__ == '__main__':
+    app.run_polling()
